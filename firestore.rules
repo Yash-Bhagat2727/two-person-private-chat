@@ -1,0 +1,307 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------------------------------------------------------------------------
+    // Helper functions
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isMember(roomData) {
+      return isSignedIn()
+        && roomData.memberIds is list
+        && request.auth.uid in roomData.memberIds;
+    }
+
+    function isApprovedPair(roomData) {
+      return roomData.memberIds is list
+        && roomData.memberIds.size() == 2
+        && request.auth.uid in roomData.memberIds;
+    }
+
+    function isValidExpiry(value) {
+      return value in ['off', '1h', '24h', '7d'];
+    }
+
+    function expectedExpiryMatches(expirySetting, expiresAt) {
+      return (expirySetting == 'off' && expiresAt == null)
+        || (expirySetting == '1h'
+          && expiresAt is timestamp
+          && expiresAt > request.time
+          && expiresAt <= request.time + duration.value(2, 'h'))
+        || (expirySetting == '24h'
+          && expiresAt is timestamp
+          && expiresAt > request.time
+          && expiresAt <= request.time + duration.value(25, 'h'))
+        || (expirySetting == '7d'
+          && expiresAt is timestamp
+          && expiresAt > request.time
+          && expiresAt <= request.time + duration.value(169, 'h'));
+    }
+
+    function isSelfAppendOnly(beforeList, afterList) {
+      return afterList is list
+        && afterList.hasAll(beforeList)
+        && afterList.toSet().difference(beforeList.toSet()).hasOnly([request.auth.uid]);
+    }
+
+    function roomDoc(roomId) {
+      return get(/databases/$(database)/documents/rooms/$(roomId)).data;
+    }
+
+    // -------------------------------------------------------------------------
+    // Users collection
+    // Strictly owner-only so personal details cannot be enumerated by strangers.
+    // Display names needed for the two-person room handshake are stored on the
+    // room document itself.
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+
+      allow create: if isOwner(userId)
+        && request.resource.data.keys().hasOnly([
+          'displayName', 'createdAt', 'accountStatus', 'activeRoomId'
+        ])
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() >= 1
+        && request.resource.data.displayName.size() <= 40
+        && request.resource.data.accountStatus == 'active';
+
+      allow update: if isOwner(userId)
+        && request.resource.data.keys().hasOnly([
+          'displayName', 'createdAt', 'accountStatus', 'activeRoomId'
+        ])
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() >= 1
+        && request.resource.data.displayName.size() <= 40
+        && request.resource.data.accountStatus in ['active', 'deletion_requested'];
+
+      allow delete: if isOwner(userId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Invite lookup collection
+    // Maps a random invite code -> roomId so a second user can request to join
+    // WITHOUT having permission to list or read arbitrary room documents.
+    // Never allow `list`.
+    // -------------------------------------------------------------------------
+    match /invites/{inviteCode} {
+      allow get: if isSignedIn();
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && inviteCode.size() >= 6
+        && inviteCode.size() <= 16
+        && request.resource.data.keys().hasOnly(['roomId', 'creatorId', 'createdAt', 'active'])
+        && request.resource.data.creatorId == request.auth.uid
+        && request.resource.data.active == true;
+
+      allow update: if isSignedIn()
+        && resource.data.creatorId == request.auth.uid
+        && request.resource.data.active == false;
+
+      allow delete: if isSignedIn()
+        && resource.data.creatorId == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // Private rooms (strictly capped at exactly 2 approved user IDs)
+    // -------------------------------------------------------------------------
+    match /rooms/{roomId} {
+      // Never allow listing rooms (prevents discovery/enumeration).
+      allow list: if false;
+
+      // Only the creator, pending requester, or approved members can read.
+      allow get: if isSignedIn() && (
+        isMember(resource.data)
+        || resource.data.pendingUserId == request.auth.uid
+      );
+
+      // Creator starts a room with only themselves in memberIds.
+      allow create: if isSignedIn()
+        && request.resource.data.creatorId == request.auth.uid
+        && request.resource.data.memberIds == [request.auth.uid]
+        && request.resource.data.memberIds.size() == 1
+        && request.resource.data.roomStatus == 'waiting'
+        && isValidExpiry(request.resource.data.expiryDuration)
+        && request.resource.data.pendingUserId == null;
+
+      allow update: if isSignedIn() && (
+        // Case 1: Second user submits a join request using a valid roomId from /invites/{code}.
+        // They CANNOT add themselves to memberIds; the creator must explicitly approve.
+        (
+          resource.data.roomStatus == 'waiting'
+          && resource.data.memberIds.size() == 1
+          && !(request.auth.uid in resource.data.memberIds)
+          && resource.data.pendingUserId == null
+          && request.resource.data.pendingUserId == request.auth.uid
+          && request.resource.data.roomStatus == 'pending_approval'
+          && request.resource.data.memberIds == resource.data.memberIds
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['pendingUserId', 'pendingUserName', 'roomStatus', 'updatedAt'])
+        )
+        // Case 2: Creator approves the pending user -> exactly 2 members, status active.
+        || (
+          resource.data.creatorId == request.auth.uid
+          && resource.data.roomStatus == 'pending_approval'
+          && resource.data.pendingUserId != null
+          && request.resource.data.roomStatus == 'active'
+          && request.resource.data.memberIds.size() == 2
+          && request.resource.data.memberIds[0] == resource.data.creatorId
+          && request.resource.data.memberIds[1] == resource.data.pendingUserId
+          && request.resource.data.pendingUserId == null
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['memberIds', 'memberNames', 'pendingUserId', 'pendingUserName', 'roomStatus', 'updatedAt'])
+        )
+        // Case 3: Creator declines the pending request -> back to waiting.
+        || (
+          resource.data.creatorId == request.auth.uid
+          && resource.data.roomStatus == 'pending_approval'
+          && request.resource.data.pendingUserId == null
+          && request.resource.data.roomStatus == 'waiting'
+          && request.resource.data.memberIds == resource.data.memberIds
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['pendingUserId', 'pendingUserName', 'roomStatus', 'updatedAt'])
+        )
+        // Case 4: Either approved member updates expiry setting while room is active.
+        || (
+          isApprovedPair(resource.data)
+          && resource.data.roomStatus == 'active'
+          && request.resource.data.memberIds == resource.data.memberIds
+          && isValidExpiry(request.resource.data.expiryDuration)
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['expiryDuration', 'updatedAt'])
+        )
+        // Case 5: Either approved member disconnects or blocks the room.
+        || (
+          isMember(resource.data)
+          && request.resource.data.roomStatus in ['disconnected', 'blocked']
+          && request.resource.data.blockedBy == request.auth.uid
+          && request.resource.data.memberIds == resource.data.memberIds
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['roomStatus', 'blockedBy', 'updatedAt'])
+        )
+      );
+
+      // Only the creator can delete an unused waiting room; active rooms use
+      // disconnect/deletion flows so both parties see status cleanly.
+      allow delete: if isSignedIn()
+        && resource.data.creatorId == request.auth.uid
+        && resource.data.memberIds.size() == 1;
+
+      // -----------------------------------------------------------------------
+      // Messages subcollection
+      // Only the two approved member IDs can read/write.
+      // -----------------------------------------------------------------------
+      match /messages/{messageId} {
+        allow read: if isSignedIn()
+          && isApprovedPair(roomDoc(roomId));
+
+        allow create: if isSignedIn()
+          && isApprovedPair(roomDoc(roomId))
+          && roomDoc(roomId).roomStatus == 'active'
+          && request.resource.data.senderId == request.auth.uid
+          && request.resource.data.messageType == 'text'
+          && request.resource.data.content is string
+          && request.resource.data.content.size() >= 1
+          && request.resource.data.content.size() <= 4000
+          && request.resource.data.createdAt == request.time
+          && expectedExpiryMatches(roomDoc(roomId).expiryDuration, request.resource.data.expiresAt)
+          && request.resource.data.deletedAt == null
+          && request.resource.data.deletedFor is list
+          && request.resource.data.deletedFor.size() == 0;
+
+        allow update: if isSignedIn()
+          && isApprovedPair(roomDoc(roomId))
+          && (
+            // Sender may "delete for both" (clears message content and stamps deletedAt).
+            (
+              resource.data.senderId == request.auth.uid
+              && request.resource.data.content == ''
+              && request.resource.data.deletedAt == request.time
+              && request.resource.data.diff(resource.data).affectedKeys()
+                .hasOnly(['content', 'deletedAt', 'replyToPreview'])
+            )
+            // Either member may append ONLY their own UID to deletedFor or readBy.
+            || (
+              request.resource.data.diff(resource.data).affectedKeys()
+                .hasOnly(['deletedFor', 'readBy'])
+              && request.resource.data.content == resource.data.content
+              && request.resource.data.senderId == resource.data.senderId
+              && request.resource.data.createdAt == resource.data.createdAt
+              && request.resource.data.expiresAt == resource.data.expiresAt
+              && isSelfAppendOnly(resource.data.deletedFor, request.resource.data.deletedFor)
+              && isSelfAppendOnly(resource.data.readBy, request.resource.data.readBy)
+            )
+          );
+
+        // Individual client hard-deletes are denied; expiry cleanup runs via
+        // trusted Cloud Function or Firestore TTL policy.
+        allow delete: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Calls signaling (Phases 6-7, WebRTC)
+    // Short-lived SDP/ICE setup data ONLY (no audio/video media is stored).
+    // Strictly restricted to the two approved members of an active room.
+    // -------------------------------------------------------------------------
+    function callDoc(callId) {
+      return get(/databases/$(database)/documents/calls/$(callId)).data;
+    }
+
+    function isCallParticipant(data) {
+      return isSignedIn()
+        && (data.callerId == request.auth.uid || data.calleeId == request.auth.uid);
+    }
+
+    match /calls/{callId} {
+      allow get, list: if isCallParticipant(resource.data);
+
+      allow create: if isSignedIn()
+        && request.resource.data.callerId == request.auth.uid
+        && request.resource.data.calleeId is string
+        && request.resource.data.calleeId != request.auth.uid
+        && request.resource.data.roomId is string
+        && isApprovedPair(roomDoc(request.resource.data.roomId))
+        && request.resource.data.calleeId in roomDoc(request.resource.data.roomId).memberIds
+        && roomDoc(request.resource.data.roomId).roomStatus == 'active'
+        && request.resource.data.callType in ['voice', 'video']
+        && request.resource.data.status == 'ringing'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.endedAt == null;
+
+      allow update: if isCallParticipant(resource.data)
+        && request.resource.data.roomId == resource.data.roomId
+        && request.resource.data.callerId == resource.data.callerId
+        && request.resource.data.calleeId == resource.data.calleeId
+        && request.resource.data.callType == resource.data.callType
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.status in ['ringing', 'accepted', 'declined', 'ended', 'missed'];
+
+      allow delete: if isCallParticipant(resource.data);
+
+      match /callerCandidates/{candidateId} {
+        allow read, delete: if isCallParticipant(callDoc(callId));
+        allow create: if isSignedIn() && callDoc(callId).callerId == request.auth.uid;
+      }
+
+      match /calleeCandidates/{candidateId} {
+        allow read, delete: if isCallParticipant(callDoc(callId));
+        allow create: if isSignedIn() && callDoc(callId).calleeId == request.auth.uid;
+      }
+    }
+
+    // Default deny everything else.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

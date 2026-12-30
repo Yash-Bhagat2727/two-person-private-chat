@@ -1,0 +1,33 @@
+# Flutter / Dart
+.dart_tool/
+.packages
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+.metadata
+*.iml
+
+# Firebase secrets & generated platform config (never commit real keys!)
+android/app/google-services.json
+ios/Runner/GoogleService-Info.plist
+lib/firebase_options.dart
+.firebaserc
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+
+# Signing keys
+*.jks
+*.keystore
+android/key.properties
+
+# Node / Cloud Functions
+functions/node_modules/
+functions/lib/
+firebase-tests/node_modules/
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
